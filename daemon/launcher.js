@@ -32,7 +32,7 @@ async function startDaemon() {
   child.unref();
 
   // Wait for daemon to be ready
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 120; i++) {
     await new Promise(r => setTimeout(r, 250));
     if (await isDaemonRunning()) return { started: true, pid: child.pid };
   }
