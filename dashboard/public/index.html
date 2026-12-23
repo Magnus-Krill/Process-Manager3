@@ -3412,7 +3412,7 @@ function _tickProcMemModal() {
       <div><span class="rpd-lbl">PID</span><span class="rpd-val">${p.pid || '—'}</span></div>
       <div><span class="rpd-lbl">Status</span><span class="rpd-val">${statusPill}</span></div>
       <div><span class="rpd-lbl">Uptime</span><span class="rpd-val">${formatUptime(p.uptime)}</span></div>
-      <div><span class="rpd-lbl">RSS (OS)</span><span class="rpd-val">${p.memory != null ? p.memory + ' MB' : '—'}</span></div>
+      <div><span class="rpd-lbl">RSS (OS)</span><span class="rpd-val">${p.memory != null ? p.memory + ' MB' : '—'}${p.children ? ` · main ${p.ownMemory} MB + ${p.children} child${p.children === 1 ? '' : 'ren'}` : ''}</span></div>
       <div><span class="rpd-lbl">Mem limit</span><span class="rpd-val">${p.memoryLimit > 0 ? p.memoryLimit + ' MB' : 'none'}</span></div>
       <div><span class="rpd-lbl">Restarts</span><span class="rpd-val">${p.restartCount} / ${p.maxRestarts === -1 ? '∞' : p.maxRestarts}</span></div>
     </div>

@@ -127,7 +127,7 @@ and restarts exactly that set. A process you stopped by hand is not flagged and 
 --no-autorestart        Disable crash auto-restart
 --max-restarts <n>      Max crashes in a row before giving up  (default: 15, -1 = never give up;
                         a run that lasted over a minute resets the count)
---memory-limit <mb>     Auto-restart if RAM exceeds this limit
+--memory-limit <mb>     Auto-restart if RAM, including child processes, exceeds this limit
 ```
 
 ### `pm3 logs` options
@@ -222,6 +222,12 @@ for that one process:
   per-structure **Measure size** button
 
 Every other stat cell (CPU, Net, Sockets) still opens the combined Stats modal.
+
+### Child processes
+
+On Linux, CPU, RAM, network and socket figures cover the managed process and everything it
+started, such as workers, JVMs or the app behind an `npm start`. The memory modal shows how
+much belongs to the main process. The heap split below always describes the main process only.
 
 ### Per-process memory split
 

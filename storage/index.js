@@ -46,7 +46,7 @@ let _procs = null;
 let _procsJSON = null;   // what is on disk now, to skip identical rewrites
 
 // Refreshed every stats tick and meaningless after a daemon restart, so never written.
-const VOLATILE = { cpu: 0, memory: 0, uptime: 0, memDetail: null, connections: 0, netRx: 0, netTx: 0 };
+const VOLATILE = { cpu: 0, memory: 0, ownMemory: 0, children: 0, uptime: 0, memDetail: null, connections: 0, netRx: 0, netTx: 0 };
 
 function loadProcesses() {
   if (!_procs) _procs = readJSON(PATHS.processes, {});

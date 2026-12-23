@@ -1,7 +1,7 @@
 // node test/process-lifecycle.js — lifecycle edge cases in core/processManager, no daemon needed:
 // duplicate starts, double restarts, renaming a running process, signal deaths, restart limits.
 const assert = require('assert');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -15,7 +15,7 @@ const alive = pid => { try { process.kill(pid, 0); return true; } catch { return
 const script = (file, body) => { const p = path.join(dir, file); fs.writeFileSync(p, body); return p; };
 const idle = script('idle.js', 'setInterval(() => {}, 1000);');
 const dies = script('dies.js', 'process.exit(3);');
-const children = file => { try { return execSync(`pgrep -f ${file}`, { encoding: 'utf8' }).trim().split('\n').length; } catch { return 0; } };
+const children = file => { try { return execFileSync('pgrep', ['-f', file], { encoding: 'utf8' }).trim().split('\n').length; } catch { return 0; } };
 
 (async () => {
   // A second start under a running name is refused instead of orphaning the first child
@@ -57,6 +57,28 @@ const children = file => { try { return execSync(`pgrep -f ${file}`, { encoding:
   const d = pm.getProcessInfo('d');
   assert.strictEqual(d.restartCount, 2);
   assert.strictEqual(d.status, 'crashed');
+
+  // Every metric covers child and grandchild processes, not only the managed one
+  if (process.platform === 'linux') {
+    const leaf = script('leaf.js', `const hog = Buffer.alloc(120 * 1024 * 1024, 1);
+      require('net').createServer().listen(0, '127.0.0.1');
+      setInterval(() => { for (const end = Date.now() + 60; Date.now() < end;); require('fs').readFileSync('/proc/self/maps'); }, 100);`);
+    const middle = script('middle.js', `require('child_process').spawn(process.execPath, [${JSON.stringify(leaf)}]); setInterval(() => {}, 1000);`);
+    const top = script('top.js', `require('child_process').spawn(process.execPath, [${JSON.stringify(middle)}]); setInterval(() => {}, 1000);`);
+    pm.startProcess({ script: top, name: 'tree' });
+    await sleep(1500);
+    await pm.updateStats();
+    await sleep(1000);
+    await pm.updateStats();
+    const tree = pm.getProcessInfo('tree');
+    assert.strictEqual(tree.children, 2);
+    assert.ok(tree.memory > tree.ownMemory + 120, `memory ${tree.memory} MB, main ${tree.ownMemory} MB`);
+    assert.ok(tree.cpu > 30, `cpu ${tree.cpu}`);
+    assert.strictEqual(tree.connections, 1);
+    assert.ok(tree.netRx > 0);
+    await pm.stopProcess('tree');
+    assert.strictEqual(pm.getProcessInfo('tree').children, 0);
+  }
 
   await pm.stopAll(2000);
   assert.strictEqual(children(idle), 0, 'stopAll leaves nothing behind');

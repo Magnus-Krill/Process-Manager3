@@ -290,6 +290,8 @@ function _spawnProcess(procRecord) {
     procs2[name].exitCode = code;
     procs2[name].cpu = 0;
     procs2[name].memory = 0;
+    procs2[name].ownMemory = 0;
+    procs2[name].children = 0;
     procs2[name].memDetail = null;
     procs2[name].connections = 0;
     procs2[name].netRx = 0;
@@ -368,14 +370,14 @@ function _spawnProcess(procRecord) {
     entry.memCheck = setInterval(() => {
       const pid = entry.proc.pid;
       if (!pid) return;
-      pidusage(pid, (err, stats) => {
-        if (err || !stats) return;
-        const mb = stats.memory / 1024 / 1024;
+      _treeUsage(_processTrees([pid])).then(usage => {
+        if (!usage.has(pid) || entry.proc.pid !== pid || runtime[entry.name] !== entry) return;
+        const mb = usage.get(pid).memory / 1024 / 1024;
         if (mb > procRecord.memoryLimit) {
           storage.appendLog(entry.name, 'err', `[${new Date().toISOString()}] [PM3] Memory limit exceeded (${mb.toFixed(1)}MB > ${procRecord.memoryLimit}MB), restarting...`);
           restartProcess(entry.name);
         }
-      });
+      }).catch(() => {});
     }, 5000);
   }
 }
@@ -481,6 +483,8 @@ function stopProcess(name) {
   procs[name].status = STATUS.STOPPED;
   procs[name].cpu = 0;
   procs[name].memory = 0;
+  procs[name].ownMemory = 0;
+  procs[name].children = 0;
   procs[name].memDetail = null;
   procs[name].connections = 0;
   procs[name].netRx = 0;
@@ -601,6 +605,44 @@ function deleteProcess(name) {
   return record;
 }
 
+// --- Usage of a whole process tree ---
+// Workers, JVMs and wrapped commands belong to the app that started them.
+// Linux only: elsewhere the tree is just the managed process.
+function _processTrees(roots) {
+  const children = new Map();
+  if (process.platform === 'linux') {
+    for (const pid of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(pid)) continue;
+      try {
+        // The name may contain spaces and brackets; the parent PID follows the last ')'.
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+        if (!children.has(ppid)) children.set(ppid, []);
+        children.get(ppid).push(Number(pid));
+      } catch {}   // exited since readdir
+    }
+  }
+  return new Map(roots.map(root => {
+    const tree = [root];
+    for (const pid of tree) tree.push(...(children.get(pid) || []));
+    return [root, tree];
+  }));
+}
+
+// Pages shared between related processes count once per process, as in `ps`.
+async function _treeUsage(trees) {
+  const stats = await pidusage([...trees.values()].flat());
+  const usage = new Map();
+  for (const [root, tree] of trees) {
+    if (!stats[root]) continue;
+    const live = tree.map(pid => stats[pid]).filter(Boolean);
+    const sum = key => live.reduce((total, s) => total + s[key], 0);
+    usage.set(root, { cpu: sum('cpu'), memory: sum('memory'), ownMemory: stats[root].memory,
+      elapsed: stats[root].elapsed, children: live.length - 1 });
+  }
+  return usage;
+}
+
 // --- Get info ---
 function getProcessInfo(name) {
   const procs = storage.loadProcesses();
@@ -621,16 +663,19 @@ async function updateStats() {
   if (!pids.length) return;
 
   try {
-    const stats = await pidusage(pids);
+    const trees = _processTrees(pids);
+    const usage = await _treeUsage(trees);
     let changed = false;
 
     for (const [name, r] of Object.entries(runtime)) {
       if (!r.proc || !r.proc.pid) continue;
-      const s = stats[r.proc.pid];
+      const s = usage.get(r.proc.pid);
       if (!s) continue;
       if (procs[name]) {
         procs[name].cpu = parseFloat(s.cpu.toFixed(1));
         procs[name].memory = Math.round(s.memory / 1024 / 1024);
+        procs[name].ownMemory = Math.round(s.ownMemory / 1024 / 1024);
+        procs[name].children = s.children;
         procs[name].uptime = s.elapsed ? Math.floor(s.elapsed / 1000) : 0;
         // Refreshed on memDetail's own 12 s schedule, carried on every 2 s broadcast
         // so the dashboard never has to poll for it.
@@ -656,51 +701,59 @@ async function updateStats() {
 
       for (const [name, r] of Object.entries(runtime)) {
         if (!r.proc?.pid || !procs[name]) continue;
-        const pid = r.proc.pid;
+        const tree = trees.get(r.proc.pid);
+        if (!tree) continue;   // started while the stats were read
 
-        // Count only real TCP/UDP sockets by cross-referencing fd symlinks with tcpInodes
-        try {
-          const fds = fs.readdirSync(`/proc/${pid}/fd`);
-          let sockets = 0;
-          for (const fd of fds) {
-            try {
-              const m = fs.readlinkSync(`/proc/${pid}/fd/${fd}`).match(/^socket:\[(\d+)\]$/);
-              if (m && tcpInodes.has(m[1])) sockets++;
-            } catch {}
-          }
-          procs[name].connections = sockets;
-          changed = true;
-        } catch {}
+        // Count only real TCP/UDP sockets by cross-referencing fd symlinks with tcpInodes.
+        // A socket inherited by several processes is still one socket.
+        const sockets = new Set();
+        for (const pid of tree) {
+          try {
+            for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) {
+              try {
+                const m = fs.readlinkSync(`/proc/${pid}/fd/${fd}`).match(/^socket:\[(\d+)\]$/);
+                if (m && tcpInodes.has(m[1])) sockets.add(m[1]);
+              } catch {}
+            }
+          } catch {}
+        }
+        procs[name].connections = sockets.size;
+        changed = true;
 
         // Network I/O via /proc/<pid>/io:
         // rchar/wchar = total read/write syscall bytes (disk + network + pipes)
         // read_bytes/write_bytes = actual disk bytes only
         // => (rchar - read_bytes) ≈ network+pipe RX  |  (wchar - write_bytes) ≈ network+pipe TX
-        try {
-          const io = {};
-          fs.readFileSync(`/proc/${pid}/io`, 'utf8').split('\n').forEach(line => {
-            const [k, v] = line.split(': ');
-            if (k && v !== undefined) io[k.trim()] = parseInt(v.trim()) || 0;
-          });
-          const now = Date.now();
-          const prev = prevProcIO[pid];
-          if (prev) {
-            const dt = (now - prev.ts) / 1000;
-            if (dt >= 0.5) {
-              const rxDelta = Math.max(0, (io.rchar - prev.rchar) - (io.read_bytes - prev.read_bytes));
-              const txDelta = Math.max(0, (io.wchar - prev.wchar) - (io.write_bytes - prev.write_bytes));
-              procs[name].netRx = Math.round(rxDelta / dt);
-              procs[name].netTx = Math.round(txDelta / dt);
-              changed = true;
+        let netRx = 0, netTx = 0, measured = false;
+        for (const pid of tree) {
+          try {
+            const io = {};
+            fs.readFileSync(`/proc/${pid}/io`, 'utf8').split('\n').forEach(line => {
+              const [k, v] = line.split(': ');
+              if (k && v !== undefined) io[k.trim()] = parseInt(v.trim()) || 0;
+            });
+            const now = Date.now();
+            const prev = prevProcIO[pid];
+            if (prev) {
+              const dt = (now - prev.ts) / 1000;
+              if (dt < 0.5) continue;
+              netRx += Math.max(0, (io.rchar - prev.rchar) - (io.read_bytes - prev.read_bytes)) / dt;
+              netTx += Math.max(0, (io.wchar - prev.wchar) - (io.write_bytes - prev.write_bytes)) / dt;
+              measured = true;
             }
-          }
-          prevProcIO[pid] = { rchar: io.rchar, wchar: io.wchar, read_bytes: io.read_bytes, write_bytes: io.write_bytes, ts: Date.now() };
-        } catch {}
+            prevProcIO[pid] = { rchar: io.rchar, wchar: io.wchar, read_bytes: io.read_bytes, write_bytes: io.write_bytes, ts: now };
+          } catch {}
+        }
+        if (measured) {
+          procs[name].netRx = Math.round(netRx);
+          procs[name].netTx = Math.round(netTx);
+        }
       }
     }
 
     // Every restart gets a new pid, so snapshots of exited ones would otherwise pile up forever.
-    for (const pid of Object.keys(prevProcIO)) if (!pids.includes(+pid)) delete prevProcIO[pid];
+    const seen = new Set([...trees.values()].flat());
+    for (const pid of Object.keys(prevProcIO)) if (!seen.has(+pid)) delete prevProcIO[pid];
 
     // Stats stay in RAM: the records are the live in-memory copy, and none of these fields
     // are persisted anyway, so a save here would only rewrite an identical file.
